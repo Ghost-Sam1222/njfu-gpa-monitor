@@ -30,8 +30,45 @@ class ExamStageError(ExamSourceError):
         super().__init__("Exam query unavailable")
 
 
+AUTH_STAGES = frozenset(
+    {
+        "login",
+        "wait_login",
+        "open_exam",
+        "exam_form",
+        "discover_projects",
+        "submit_query",
+        "follow_redirect",
+        "read_frame",
+        "parse_table",
+        "unknown",
+    }
+)
+AUTH_REASONS = frozenset(
+    {
+        "missing_credentials",
+        "credentials_rejected",
+        "verification_required",
+        "account_locked",
+        "still_on_login",
+        "session_expired",
+        "form_unavailable",
+        "auth",
+    }
+)
+
+
 class ExamAuthenticationError(ExamSourceError):
-    pass
+    def __init__(
+        self,
+        message: str = "NJFU authentication failed",
+        *,
+        stage: str = "unknown",
+        reason: str = "auth",
+    ) -> None:
+        self.stage = stage if stage in AUTH_STAGES else "unknown"
+        self.reason = reason if reason in AUTH_REASONS else "auth"
+        super().__init__(message)
 
 
 class ExamParseError(ExamSourceError):
@@ -94,6 +131,14 @@ def _is_njfu_url(url: str) -> bool:
 def _require_njfu_url(url: str) -> None:
     if not _is_njfu_url(url):
         raise ExamSourceError("Refusing to send credentials outside approved NJFU HTTPS hosts.")
+
+
+def _upgrade_njfu_http_url(url: str) -> str:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "http" and host in ALLOWED_NJFU_HOSTS and parsed.port in (None, 80):
+        return parsed._replace(scheme="https", netloc=host).geturl()
+    return url
 
 
 def _is_login_url(url: str) -> bool:
@@ -175,7 +220,9 @@ async def _fetch_exams(settings: ExamSettings) -> ExamFetchResult:
                 stage = "login"
                 if not settings.username or not settings.password:
                     raise ExamAuthenticationError(
-                        "JW_COOKIE expired; configure JW_USERNAME and JW_PASSWORD as fallback."
+                        "JW_COOKIE expired; configure JW_USERNAME and JW_PASSWORD as fallback.",
+                        stage="login",
+                        reason="missing_credentials",
                     )
                 _require_njfu_url(page.url)
                 stage = "fill_username"
@@ -185,21 +232,27 @@ async def _fetch_exams(settings: ExamSettings) -> ExamFetchResult:
                 stage = "submit_login"
                 await page.click('#fm1 #passbutton:visible, button[type="submit"]:visible')
                 stage = "wait_login"
-                await page.wait_for_load_state("domcontentloaded", timeout=60000)
-                await page.wait_for_timeout(1200)
-            _require_njfu_url(page.url)
+                await _wait_for_login_completion(page)
+            _require_njfu_url(_upgrade_njfu_http_url(page.url))
             if _is_login_url(page.url):
                 raise ExamAuthenticationError(
-                    "Login did not complete; verify credentials or interactive verification requirements."
+                    "Login did not complete; verify credentials or interactive verification requirements.",
+                    stage="wait_login",
+                    reason="still_on_login",
                 )
 
             stage = "open_exam"
             await page.goto(query_url, wait_until="domcontentloaded", timeout=60000)
-            _require_njfu_url(page.url)
+            _require_njfu_url(_upgrade_njfu_http_url(page.url))
             if _is_login_url(page.url):
-                raise ExamAuthenticationError("The NJFU login session expired before the exam query.")
+                raise ExamAuthenticationError(
+                    "The NJFU login session expired before the exam query.",
+                    stage="open_exam",
+                    reason="session_expired",
+                )
 
             stage = "discover_projects"
+            await _upgrade_insecure_njfu_form_targets(page)
             projects = await _discover_exam_projects(page, settings.semester)
             exams: list[Exam] = []
             failed: list[ExamProject] = []
@@ -246,7 +299,11 @@ async def _fetch_exams(settings: ExamSettings) -> ExamFetchResult:
 
 async def _discover_exam_projects(page: Any, semester: str) -> list[ExamProject]:
     if await page.locator("#xnxqid").count() != 1:
-        raise ExamAuthenticationError("The NJFU exam query form is unavailable after login.")
+        raise ExamAuthenticationError(
+            "The NJFU exam query form is unavailable after login.",
+            stage="exam_form",
+            reason="form_unavailable",
+        )
     selected = await page.select_option("#xnxqid", semester)
     if semester not in selected:
         raise ExamParseError("The requested semester is unavailable in the exam query form.")
@@ -285,7 +342,11 @@ async def _discover_exam_projects(page: Any, semester: str) -> list[ExamProject]
 def parse_exam_projects_text(text: str) -> list[ExamProject]:
     text = text.lstrip("\ufeff")
     if _looks_like_login_page(text):
-        raise ExamAuthenticationError("The NJFU login session expired during project discovery.")
+        raise ExamAuthenticationError(
+            "The NJFU login session expired during project discovery.",
+            stage="discover_projects",
+            reason="session_expired",
+        )
     try:
         data = json.loads(text)
     except json.JSONDecodeError as exc:
@@ -337,6 +398,103 @@ async def _await_frame_domcontentloaded(frame: Any) -> None:
             raise
 
 
+async def _classify_login_page_reason(page: Any) -> str | None:
+    locator = getattr(page, "locator", None)
+    if not callable(locator):
+        return None
+    try:
+        inner_text_fn = getattr(locator("body"), "inner_text", None)
+        if not callable(inner_text_fn):
+            return None
+        maybe_text = inner_text_fn()
+        if not inspect.isawaitable(maybe_text):
+            return None
+        text = _normalize_text(await maybe_text)
+    except Exception:
+        return None
+    if any(marker in text for marker in ("用户名或密码错误", "账号或密码错误", "密码错误")):
+        return "credentials_rejected"
+    if any(marker in text for marker in ("验证码", "滑块", "人机验证")):
+        return "verification_required"
+    if any(marker in text for marker in ("账号已锁定", "账户已锁定", "账号已停用")):
+        return "account_locked"
+    return None
+
+
+async def _wait_for_login_completion(page: Any, *, max_polls: int = 80, poll_ms: int = 250) -> None:
+    for attempt in range(max_polls):
+        current_url = getattr(page, "url", "")
+        if (
+            isinstance(current_url, str)
+            and current_url.startswith("https://")
+            and not _is_login_url(current_url)
+            and "ticket=" not in current_url.lower()
+        ):
+            await _await_frame_domcontentloaded(page)
+            return
+        if attempt >= 5 and isinstance(current_url, str) and _is_login_url(current_url):
+            failure_reason = await _classify_login_page_reason(page)
+            if failure_reason is not None:
+                raise ExamAuthenticationError(
+                    "Login did not complete; verify credentials or interactive verification requirements.",
+                    stage="wait_login",
+                    reason=failure_reason,
+                )
+        await page.wait_for_timeout(poll_ms)
+
+    current_url = getattr(page, "url", "")
+    if isinstance(current_url, str) and _is_login_url(current_url):
+        failure_reason = await _classify_login_page_reason(page) or "still_on_login"
+        raise ExamAuthenticationError(
+            "Login did not complete; verify credentials or interactive verification requirements.",
+            stage="wait_login",
+            reason=failure_reason,
+        )
+
+
+async def _upgrade_insecure_njfu_form_targets(page: Any) -> None:
+    evaluate = getattr(page, "evaluate", None)
+    if not callable(evaluate):
+        return
+    awaitable = evaluate(
+        """() => {
+            const upgrade = raw => String(raw || '').replace(
+                /^http:\\/\\/(jwxt|authserver|uia)\\.njfu\\.edu\\.cn(?::80)?(?=\\/|$)/i,
+                'https://$1.njfu.edu.cn'
+            );
+            if (document.head && !document.querySelector('meta[data-njfu-upgrade]')) {
+                const meta = document.createElement('meta');
+                meta.httpEquiv = 'Content-Security-Policy';
+                meta.content = 'upgrade-insecure-requests';
+                meta.setAttribute('data-njfu-upgrade', '1');
+                document.head.prepend(meta);
+            }
+            for (const base of document.querySelectorAll('base[href]')) {
+                const current = base.getAttribute('href') || '';
+                const next = upgrade(current);
+                if (next !== current) base.setAttribute('href', next);
+            }
+            for (const form of document.querySelectorAll('form[action]')) {
+                const current = form.getAttribute('action') || '';
+                const next = upgrade(current);
+                if (next !== current) form.setAttribute('action', next);
+            }
+            if (!window.__njfuSubmitUpgraded && typeof HTMLFormElement !== 'undefined') {
+                const rawSubmit = HTMLFormElement.prototype.submit;
+                HTMLFormElement.prototype.submit = function () {
+                    const current = this.getAttribute('action') || '';
+                    const next = upgrade(current);
+                    if (next !== current) this.setAttribute('action', next);
+                    return rawSubmit.apply(this, arguments);
+                };
+                window.__njfuSubmitUpgraded = true;
+            }
+        }"""
+    )
+    if inspect.isawaitable(awaitable):
+        await awaitable
+
+
 async def _query_exam_project(
     page: Any,
     base_url: str,
@@ -356,11 +514,16 @@ async def _query_exam_project(
             raise ExamParseError("The exam project cannot be selected in the query form.")
 
         step = "submit_query"
+        await _upgrade_insecure_njfu_form_targets(page)
         async with page.expect_response(lambda response: EXAM_LIST_PATH in response.url) as response_info:
             await page.click("#btn_query")
         response = await response_info.value
         if _is_login_url(response.url):
-            raise ExamAuthenticationError("The NJFU login session expired during the exam query.")
+            raise ExamAuthenticationError(
+                "The NJFU login session expired during the exam query.",
+                stage="submit_query",
+                reason="session_expired",
+            )
         status = getattr(response, "status", 200 if response.ok else 500)
         http_redirect_target: str | None = None
         if 300 <= status < 400:
@@ -400,10 +563,14 @@ async def _query_exam_project(
         )
         if redirect_target:
             step = "follow_redirect"
-            redirect_url = urljoin(response.url, redirect_target)
-            _require_njfu_url(redirect_url)
+            redirect_url = _upgrade_njfu_http_url(urljoin(response.url, redirect_target))
             if _is_login_url(redirect_url):
-                raise ExamAuthenticationError("The NJFU login session expired during the exam query.")
+                raise ExamAuthenticationError(
+                    "The NJFU login session expired during the exam query.",
+                    stage="follow_redirect",
+                    reason="session_expired",
+                )
+            _require_njfu_url(redirect_url)
             if getattr(result_frame, "url", "") != redirect_url:
                 try:
                     await result_frame.goto(redirect_url, wait_until="domcontentloaded", timeout=60000)
@@ -420,9 +587,14 @@ async def _query_exam_project(
         for _ in range(20):
             frame_url = getattr(result_frame, "url", "")
             if isinstance(frame_url, str) and frame_url.startswith(("http://", "https://")):
-                if _is_login_url(frame_url):
-                    raise ExamAuthenticationError("The NJFU login session expired during the exam query.")
-                _require_njfu_url(frame_url)
+                upgraded_frame_url = _upgrade_njfu_http_url(frame_url)
+                if _is_login_url(upgraded_frame_url):
+                    raise ExamAuthenticationError(
+                        "The NJFU login session expired during the exam query.",
+                        stage="read_frame",
+                        reason="session_expired",
+                    )
+                _require_njfu_url(upgraded_frame_url)
             try:
                 rows = await result_frame.eval_on_selector_all(
                     "table tr",
@@ -552,7 +724,11 @@ def parse_exam_html(
     project_name: str,
 ) -> tuple[list[Exam], bool]:
     if _looks_like_login_page(html):
-        raise ExamAuthenticationError("The NJFU login session expired during the exam query.")
+        raise ExamAuthenticationError(
+            "The NJFU login session expired during the exam query.",
+            stage="parse_table",
+            reason="session_expired",
+        )
 
     parser = _ExamTableParser()
     parser.feed(html)
@@ -851,8 +1027,11 @@ def _run_cli(argv: list[str] | None = None) -> int:
         return 3
     try:
         result = asyncio.run(fetch_exams(settings))
-    except ExamAuthenticationError:
-        print("error: NJFU authentication failed", file=sys.stderr)
+    except ExamAuthenticationError as exc:
+        print(
+            f"error: NJFU authentication failed (stage={exc.stage}, reason={exc.reason})",
+            file=sys.stderr,
+        )
         return 3
     except ExamParseError as exc:
         print(f"error: NJFU exam response could not be parsed: {exc}", file=sys.stderr)

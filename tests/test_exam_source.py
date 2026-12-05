@@ -29,6 +29,8 @@ from exam_source import (
     _rows_to_html,
     _safe_failure_reason,
     _safe_response_shape,
+    _upgrade_njfu_http_url,
+    _wait_for_login_completion,
     describe_result,
     parse_exam_html,
     parse_exam_projects,
@@ -98,6 +100,16 @@ class ExamProjectTests(unittest.TestCase):
         self.assertTrue(_is_login_url("https://authserver.njfu.edu.cn/authserver/login"))
         self.assertTrue(_is_login_url("https://uia.njfu.edu.cn/cas/login"))
         self.assertFalse(_is_login_url("https://jwxt.njfu.edu.cn/jsxsd/xsks/xsksap_query"))
+
+    def test_upgrades_njfu_http_urls_only(self) -> None:
+        self.assertEqual(
+            _upgrade_njfu_http_url("http://jwxt.njfu.edu.cn:80/jsxsd/xsks/xsksap_list"),
+            "https://jwxt.njfu.edu.cn/jsxsd/xsks/xsksap_list",
+        )
+        self.assertEqual(
+            _upgrade_njfu_http_url("http://evil.example/jsxsd/xsks/xsksap_list"),
+            "http://evil.example/jsxsd/xsks/xsksap_list",
+        )
 
 
 class ExamRequestTests(unittest.IsolatedAsyncioTestCase):
@@ -273,6 +285,49 @@ class ExamRequestTests(unittest.IsolatedAsyncioTestCase):
         exams, recognized = parse_exam_html(html, "2026-2027-1", "p1", "期末考试")
         self.assertTrue(recognized)
         self.assertEqual(exams[0].course_name, "大学物理")
+
+    async def test_query_project_reports_auth_stage_when_redirected_to_login(self) -> None:
+        frame = MagicMock(url="https://jwxt.njfu.edu.cn/jsxsd/xsks/xsksap_list")
+        response = MagicMock(
+            ok=True,
+            status=200,
+            url="https://jwxt.njfu.edu.cn/jsxsd/xsks/xsksap_list",
+            frame=frame,
+        )
+        response.body = AsyncMock(
+            return_value=b"<html><script>window.top.location.href='https://uia.njfu.edu.cn/authserver/login?service=x'</script></html>"
+        )
+        page = self._make_query_page(response)
+        with self.assertRaises(ExamAuthenticationError) as ctx:
+            await _query_exam_project(
+                page, "https://jwxt.njfu.edu.cn", "2026-2027-1", ExamProject("p1", "期末考试")
+            )
+        self.assertEqual((ctx.exception.stage, ctx.exception.reason), ("follow_redirect", "session_expired"))
+
+    async def test_wait_for_login_completion_waits_past_cas_ticket_redirect(self) -> None:
+        urls = iter(
+            [
+                "https://uia.njfu.edu.cn/authserver/login",
+                "https://uia.njfu.edu.cn/authserver/login",
+                "https://jwxt.njfu.edu.cn/jsxsd/framework/xsMainV.jsp?ticket=ST-123",
+                "https://jwxt.njfu.edu.cn/jsxsd/framework/xsMainV.jsp",
+            ]
+        )
+        page = MagicMock()
+        type(page).url = property(lambda _self: next(urls, "https://jwxt.njfu.edu.cn/jsxsd/framework/xsMainV.jsp"))
+        page.wait_for_timeout = AsyncMock()
+        page.wait_for_load_state = AsyncMock()
+        await _wait_for_login_completion(page)
+        self.assertEqual(page.wait_for_timeout.await_count, 3)
+        page.wait_for_load_state.assert_awaited_once_with("domcontentloaded", timeout=60000)
+
+    async def test_wait_for_login_completion_detects_verification_requirement(self) -> None:
+        page = MagicMock(url="https://uia.njfu.edu.cn/authserver/login")
+        page.wait_for_timeout = AsyncMock()
+        page.locator.return_value.inner_text = AsyncMock(return_value="请输入验证码完成人机验证")
+        with self.assertRaises(ExamAuthenticationError) as ctx:
+            await _wait_for_login_completion(page)
+        self.assertEqual((ctx.exception.stage, ctx.exception.reason), ("wait_login", "verification_required"))
 
 class ExamHTMLTests(unittest.TestCase):
     def test_rendered_rows_round_trip_through_parser(self) -> None:
@@ -469,6 +524,24 @@ class CLITests(unittest.TestCase):
         error = ExamStageError("synthetic-secret", "synthetic-response")
         self.assertEqual((error.stage, error.reason), ("browser", "browser"))
         self.assertNotIn("synthetic", str(error))
+        auth_error = ExamAuthenticationError(
+            "synthetic-login-body", stage="synthetic-stage", reason="synthetic-reason"
+        )
+        self.assertEqual((auth_error.stage, auth_error.reason), ("unknown", "auth"))
+
+    def test_auth_diagnostic_reports_stage_without_private_exception_text(self) -> None:
+        output = io.StringIO()
+        auth_exc = ExamAuthenticationError(
+            "private-credential-detail", stage="follow_redirect", reason="session_expired"
+        )
+        with patch.dict("os.environ", {"JW_COOKIE": "synthetic-cookie"}, clear=True), patch(
+            "exam_source.fetch_exams", new=AsyncMock(side_effect=auth_exc)
+        ), redirect_stderr(output):
+            self.assertEqual(_run_cli([]), 3)
+        self.assertIn("stage=follow_redirect", output.getvalue())
+        self.assertIn("reason=session_expired", output.getvalue())
+        self.assertNotIn("private-credential-detail", output.getvalue())
+        self.assertNotIn("synthetic-cookie", output.getvalue())
 
     def test_summary_is_private_safe(self) -> None:
         result = ExamFetchResult((make_exam(course_name="不应出现在摘要"),), (ExamProject("p", "期末考试"),))
