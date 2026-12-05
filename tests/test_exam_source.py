@@ -8,6 +8,7 @@ from contextlib import redirect_stdout
 from contextlib import redirect_stderr
 from datetime import date, datetime
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from exam_source import (
@@ -15,6 +16,7 @@ from exam_source import (
     ExamFetchResult,
     ExamParseError,
     ExamProject,
+    ExamSourceError,
     _infer_campus,
     _infer_exam_type,
     _infer_query_category,
@@ -22,6 +24,7 @@ from exam_source import (
     _extract_redirect_target,
     _is_login_url,
     _parse_datetime_range,
+    _query_exam_project,
     _run_cli,
     _rows_to_html,
     _safe_failure_reason,
@@ -128,6 +131,148 @@ class ExamRequestTests(unittest.IsolatedAsyncioTestCase):
         page.locator.return_value.count = AsyncMock(return_value=0)
         with self.assertRaises(ExamAuthenticationError):
             await _discover_exam_projects(page, "2025-2026-2")
+
+    def _make_query_page(
+        self,
+        response: Any,
+        *,
+        selected_project: list[str] | None = None,
+        selected_category: list[str] | None = None,
+    ) -> MagicMock:
+        page = MagicMock()
+        page.select_option = AsyncMock(
+            side_effect=[
+                ["p1"] if selected_project is None else selected_project,
+                ["3"] if selected_category is None else selected_category,
+            ]
+        )
+        page.click = AsyncMock()
+        page.wait_for_timeout = AsyncMock()
+        response_future: asyncio.Future[Any] = asyncio.Future()
+        response_future.set_result(response)
+        response_context = MagicMock()
+        response_context.__aenter__ = AsyncMock(return_value=SimpleNamespace(value=response_future))
+        response_context.__aexit__ = AsyncMock(return_value=False)
+        page.expect_response.return_value = response_context
+        return page
+
+    async def test_query_project_recovers_when_body_evicted_and_frame_navigating(self) -> None:
+        frame = MagicMock(url="https://jwxt.njfu.edu.cn/jsxsd/xsks/redirected_result")
+        frame.eval_on_selector_all = AsyncMock(
+            side_effect=[
+                RuntimeError("Frame.eval_on_selector_all: Execution context was destroyed, most likely because of a navigation"),
+                [["课程名称", "考试时间"], ["高等数学", "2026-12-20 09:00~11:00"]],
+            ]
+        )
+        response = MagicMock(
+            ok=True,
+            status=200,
+            url="https://jwxt.njfu.edu.cn/jsxsd/xsks/xsksap_list",
+            frame=frame,
+        )
+        response.body = AsyncMock(
+            side_effect=RuntimeError(
+                "Response.body: Protocol error (Network.getResponseBody): No resource with given identifier found"
+            )
+        )
+        page = self._make_query_page(response)
+        html = await _query_exam_project(
+            page, "https://jwxt.njfu.edu.cn", "2026-2027-1", ExamProject("p1", "期末考试")
+        )
+        exams, recognized = parse_exam_html(html, "2026-2027-1", "p1", "期末考试")
+        self.assertTrue(recognized)
+        self.assertEqual(len(exams), 1)
+        self.assertEqual(exams[0].course_name, "高等数学")
+
+    async def test_query_project_tolerates_in_flight_browser_redirect(self) -> None:
+        frame = MagicMock(url="https://jwxt.njfu.edu.cn/jsxsd/xsks/redirected_result")
+        frame.goto = AsyncMock(
+            side_effect=RuntimeError(
+                'Frame.goto: Navigation to "https://jwxt.njfu.edu.cn/jsxsd/xsks/redirected_result" is interrupted by another navigation'
+            )
+        )
+        frame.wait_for_load_state = AsyncMock()
+        frame.eval_on_selector_all = AsyncMock(
+            return_value=[["课程名称", "考试时间"], ["线性代数", "2026-12-22 14:00~16:00"]]
+        )
+        response = MagicMock(
+            ok=True,
+            status=200,
+            url="https://jwxt.njfu.edu.cn/jsxsd/xsks/xsksap_list",
+            frame=frame,
+        )
+        response.body = AsyncMock(
+            return_value=b"<html><script>window.location.href='/jsxsd/xsks/redirected_result'</script></html>"
+        )
+        page = self._make_query_page(response)
+        html = await _query_exam_project(
+            page, "https://jwxt.njfu.edu.cn", "2026-2027-1", ExamProject("p1", "期末考试")
+        )
+        exams, recognized = parse_exam_html(html, "2026-2027-1", "p1", "期末考试")
+        self.assertTrue(recognized)
+        self.assertEqual(exams[0].course_name, "线性代数")
+
+    async def test_query_project_blocks_redirect_outside_njfu_hosts(self) -> None:
+        frame = MagicMock(url="https://jwxt.njfu.edu.cn/jsxsd/xsks/xsksap_list")
+        frame.goto = AsyncMock()
+        response = MagicMock(
+            ok=True,
+            status=200,
+            url="https://jwxt.njfu.edu.cn/jsxsd/xsks/xsksap_list",
+            frame=frame,
+        )
+        response.body = AsyncMock(
+            return_value=b"<html><script>window.location.href='https://evil.example/phish'</script></html>"
+        )
+        page = self._make_query_page(response)
+        with self.assertRaises(ExamSourceError) as ctx:
+            await _query_exam_project(
+                page, "https://jwxt.njfu.edu.cn", "2026-2027-1", ExamProject("p1", "期末考试")
+            )
+        frame.goto.assert_not_awaited()
+        self.assertEqual(_safe_failure_reason(ctx.exception), "follow_redirect:source")
+
+    async def test_query_project_tags_category_step_without_private_text(self) -> None:
+        page = MagicMock()
+        page.select_option = AsyncMock(
+            side_effect=[
+                ["p1"],
+                RuntimeError("Page.select_option: Error: Element is not a <select> element: synthetic-secret"),
+            ]
+        )
+        with self.assertRaises(Exception) as ctx:
+            await _query_exam_project(
+                page, "https://jwxt.njfu.edu.cn", "2026-2027-1", ExamProject("p1", "期末考试")
+            )
+        reason = _safe_failure_reason(ctx.exception)
+        self.assertEqual(reason, "select_category:not_select")
+        self.assertNotIn("synthetic-secret", reason)
+
+    async def test_query_project_follows_http_302_redirect_within_njfu(self) -> None:
+        frame = MagicMock(url="https://jwxt.njfu.edu.cn/jsxsd/xsks/xsksap_list")
+        frame.goto = AsyncMock()
+        frame.eval_on_selector_all = AsyncMock(
+            return_value=[["课程名称", "考试时间"], ["大学物理", "2026-12-23 09:00~11:00"]]
+        )
+        response = MagicMock(
+            ok=False,
+            status=302,
+            headers={"Location": "/jsxsd/xsks/redirected_result?p=1"},
+            url="https://jwxt.njfu.edu.cn/jsxsd/xsks/xsksap_list",
+            frame=frame,
+        )
+        page = self._make_query_page(response)
+        html = await _query_exam_project(
+            page, "https://jwxt.njfu.edu.cn", "2026-2027-1", ExamProject("p1", "期末考试")
+        )
+        frame.goto.assert_awaited_once_with(
+            "https://jwxt.njfu.edu.cn/jsxsd/xsks/redirected_result?p=1",
+            wait_until="domcontentloaded",
+            timeout=60000,
+        )
+        exams, recognized = parse_exam_html(html, "2026-2027-1", "p1", "期末考试")
+        self.assertTrue(recognized)
+        self.assertEqual(exams[0].course_name, "大学物理")
 
 class ExamHTMLTests(unittest.TestCase):
     def test_rendered_rows_round_trip_through_parser(self) -> None:
@@ -269,6 +414,12 @@ class SuggestionTests(unittest.TestCase):
     def test_failure_reason_never_includes_exception_message(self) -> None:
         reason = _safe_failure_reason(ExamParseError("private course response"))
         self.assertEqual(reason, "parse")
+        stepped = _safe_failure_reason(ExamParseError("private course response"), step="parse_table")
+        self.assertEqual(stepped, "parse_table:parse")
+        untrusted = _safe_failure_reason(RuntimeError("private-value"), step="synthetic-secret")
+        self.assertEqual(untrusted, "unknown:browser")
+        self.assertNotIn("synthetic", untrusted)
+        self.assertNotIn("private", untrusted)
 
     def test_response_shape_contains_no_body_content(self) -> None:
         body = b"<html><script>window.location='/private'</script></html>"

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import json
 import os
 import re
@@ -71,6 +72,18 @@ ALLOWED_NJFU_HOSTS = {
 EXAM_QUERY_PATH = "/jsxsd/xsks/xsksap_query"
 EXAM_PROJECT_PATH = "/jsxsd/xsks/xsksap_ksmc"
 EXAM_LIST_PATH = "/jsxsd/xsks/xsksap_list"
+PROJECT_QUERY_STEPS = frozenset(
+    {
+        "select_project",
+        "select_category",
+        "submit_query",
+        "read_body",
+        "follow_redirect",
+        "read_frame",
+        "parse_table",
+        "dedup_exams",
+    }
+)
 
 
 def _is_njfu_url(url: str) -> bool:
@@ -194,8 +207,10 @@ async def _fetch_exams(settings: ExamSettings) -> ExamFetchResult:
             seen_keys: set[str] = set()
 
             for project in projects:
+                project_step = "select_project"
                 try:
                     html = await _query_exam_project(page, base_url, settings.semester, project)
+                    project_step = "parse_table"
                     parsed, recognized = parse_exam_html(
                         html,
                         settings.semester,
@@ -204,6 +219,7 @@ async def _fetch_exams(settings: ExamSettings) -> ExamFetchResult:
                     )
                     if not recognized:
                         raise ExamParseError("The exam result table was not recognized.")
+                    project_step = "dedup_exams"
                     for exam in parsed:
                         key = exam.stable_key()
                         if key not in seen_keys:
@@ -213,7 +229,8 @@ async def _fetch_exams(settings: ExamSettings) -> ExamFetchResult:
                     raise
                 except Exception as exc:
                     failed.append(project)
-                    failure_reasons.append(_safe_failure_reason(exc))
+                    step_for_reason = getattr(exc, "_exam_step", None) or project_step
+                    failure_reasons.append(_safe_failure_reason(exc, step=step_for_reason))
 
             exams.sort(key=lambda item: (item.start_time, item.course_name, item.location))
             return ExamFetchResult(
@@ -276,54 +293,155 @@ def parse_exam_projects_text(text: str) -> list[ExamProject]:
     return parse_exam_projects(data)
 
 
+def _tag_project_step(exc: Exception, step: str) -> Exception:
+    if getattr(exc, "_exam_step", None) is None:
+        exc._exam_step = step if step in PROJECT_QUERY_STEPS else "unknown"  # type: ignore[attr-defined]
+    return exc
+
+
+def _is_evicted_body_error(exc: Exception) -> bool:
+    message = str(exc)
+    return any(
+        marker in message
+        for marker in (
+            "No resource with given identifier found",
+            "No data found for resource with given identifier",
+            "Response body is unavailable for redirect responses",
+        )
+    )
+
+
+def _is_transient_navigation_error(exc: Exception) -> bool:
+    message = str(exc)
+    return any(
+        marker in message
+        for marker in (
+            "interrupted by another navigation",
+            "Execution context was destroyed",
+            "Cannot find context with specified id",
+            "net::ERR_ABORTED",
+        )
+    )
+
+
+async def _await_frame_domcontentloaded(frame: Any) -> None:
+    wait_load = getattr(frame, "wait_for_load_state", None)
+    if not callable(wait_load):
+        return
+    try:
+        awaitable = wait_load("domcontentloaded", timeout=60000)
+        if inspect.isawaitable(awaitable):
+            await awaitable
+    except Exception as exc:
+        if not _is_transient_navigation_error(exc):
+            raise
+
+
 async def _query_exam_project(
     page: Any,
     base_url: str,
     semester: str,
     project: ExamProject,
 ) -> str:
-    query_category = _infer_query_category(project.name)
-    selected_project = await page.select_option("#kw0401id", project.project_id)
-    selected_category = await page.select_option("#xqlb", query_category)
-    if project.project_id not in selected_project or query_category not in selected_category:
-        raise ExamParseError("The exam project cannot be selected in the query form.")
-    async with page.expect_response(lambda response: EXAM_LIST_PATH in response.url) as response_info:
-        await page.click("#btn_query")
-    response = await response_info.value
-    if _is_login_url(response.url):
-        raise ExamAuthenticationError("The NJFU login session expired during the exam query.")
-    if not response.ok:
-        raise ExamSourceError(f"The exam query returned HTTP {response.status}.")
-    response_body = await response.body()
-    decoded_candidates: list[str] = []
-    for encoding in ("utf-8", "gb18030"):
-        try:
-            decoded = response_body.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-        decoded_candidates.append(decoded)
-        if any(marker in decoded for marker in ("课程名称", "未查询到数据", "暂无数据")):
-            return decoded
-    result_frame = response.frame
-    redirect_target = next(
-        (target for text in decoded_candidates if (target := _extract_redirect_target(text))),
-        None,
-    )
-    if redirect_target:
-        redirect_url = urljoin(response.url, redirect_target)
-        _require_njfu_url(redirect_url)
-        await result_frame.goto(redirect_url, wait_until="domcontentloaded", timeout=60000)
-    for _ in range(20):
-        rows = await result_frame.eval_on_selector_all(
-            "table tr",
-            """rows => rows.map(row =>
-                Array.from(row.querySelectorAll('th,td')).map(cell => cell.innerText.trim())
-            )""",
+    step = "select_project"
+    try:
+        query_category = _infer_query_category(project.name)
+        selected_project = await page.select_option("#kw0401id", project.project_id)
+        if project.project_id not in selected_project:
+            raise ExamParseError("The exam project cannot be selected in the query form.")
+
+        step = "select_category"
+        selected_category = await page.select_option("#xqlb", query_category)
+        if query_category not in selected_category:
+            raise ExamParseError("The exam project cannot be selected in the query form.")
+
+        step = "submit_query"
+        async with page.expect_response(lambda response: EXAM_LIST_PATH in response.url) as response_info:
+            await page.click("#btn_query")
+        response = await response_info.value
+        if _is_login_url(response.url):
+            raise ExamAuthenticationError("The NJFU login session expired during the exam query.")
+        status = getattr(response, "status", 200 if response.ok else 500)
+        http_redirect_target: str | None = None
+        if 300 <= status < 400:
+            headers = getattr(response, "headers", None)
+            if isinstance(headers, dict):
+                http_redirect_target = (
+                    headers.get("location") or headers.get("Location") or ""
+                ).strip() or None
+            response_body = b""
+        elif not response.ok:
+            raise ExamSourceError(f"The exam query returned HTTP {status}.")
+        else:
+            step = "read_body"
+            try:
+                response_body = await response.body()
+            except Exception as exc:
+                if not _is_evicted_body_error(exc):
+                    raise
+                response_body = b""
+
+        decoded_candidates: list[str] = []
+        if response_body:
+            step = "read_body"
+            for encoding in ("utf-8", "gb18030"):
+                try:
+                    decoded = response_body.decode(encoding)
+                except UnicodeDecodeError:
+                    continue
+                decoded_candidates.append(decoded)
+                if any(marker in decoded for marker in ("课程名称", "未查询到数据", "暂无数据")):
+                    return decoded
+
+        result_frame = response.frame
+        redirect_target = http_redirect_target or next(
+            (target for text in decoded_candidates if (target := _extract_redirect_target(text))),
+            None,
         )
-        if rows:
-            return _rows_to_html(rows)
-        await page.wait_for_timeout(250)
-    raise ExamParseError(f"The exam response shape is {_safe_response_shape(response_body)}.")
+        if redirect_target:
+            step = "follow_redirect"
+            redirect_url = urljoin(response.url, redirect_target)
+            _require_njfu_url(redirect_url)
+            if _is_login_url(redirect_url):
+                raise ExamAuthenticationError("The NJFU login session expired during the exam query.")
+            if getattr(result_frame, "url", "") != redirect_url:
+                try:
+                    await result_frame.goto(redirect_url, wait_until="domcontentloaded", timeout=60000)
+                except Exception as exc:
+                    if not _is_transient_navigation_error(exc):
+                        raise
+                    await _await_frame_domcontentloaded(result_frame)
+            else:
+                await _await_frame_domcontentloaded(result_frame)
+        elif not response_body:
+            await _await_frame_domcontentloaded(result_frame)
+
+        step = "read_frame"
+        for _ in range(20):
+            frame_url = getattr(result_frame, "url", "")
+            if isinstance(frame_url, str) and frame_url.startswith(("http://", "https://")):
+                if _is_login_url(frame_url):
+                    raise ExamAuthenticationError("The NJFU login session expired during the exam query.")
+                _require_njfu_url(frame_url)
+            try:
+                rows = await result_frame.eval_on_selector_all(
+                    "table tr",
+                    """rows => rows.map(row =>
+                        Array.from(row.querySelectorAll('th,td')).map(cell => cell.innerText.trim())
+                    )""",
+                )
+            except Exception as exc:
+                if not _is_transient_navigation_error(exc):
+                    raise
+                rows = []
+            if rows:
+                return _rows_to_html(rows)
+            await page.wait_for_timeout(250)
+        raise ExamParseError(f"The exam response shape is {_safe_response_shape(response_body)}.")
+    except ExamAuthenticationError:
+        raise
+    except Exception as exc:
+        raise _tag_project_step(exc, step) from exc
 
 
 def _rows_to_html(rows: list[list[str]]) -> str:
@@ -588,7 +706,7 @@ def _infer_campus(project_name: str) -> str:
     return match.group(1) if match else ""
 
 
-def _safe_failure_reason(exc: Exception) -> str:
+def _base_failure_reason(exc: Exception) -> str:
     if isinstance(exc, ExamParseError):
         match = re.search(r"response shape is (empty|login|redirect|table|html|other)", str(exc))
         if match:
@@ -597,7 +715,27 @@ def _safe_failure_reason(exc: Exception) -> str:
     if isinstance(exc, ExamSourceError):
         return "source"
     name = type(exc).__name__
-    return name if name in {"TimeoutError", "TypeError", "ValueError"} else "browser"
+    if name in {"TimeoutError", "TypeError", "ValueError"}:
+        return name
+    message = str(exc)
+    if name == "TargetClosedError" or "Target page, context or browser has been closed" in message:
+        return "target_closed"
+    if "Element is not a <select> element" in message:
+        return "not_select"
+    if _is_evicted_body_error(exc):
+        return "body_evicted"
+    if _is_transient_navigation_error(exc) or "Frame was detached" in message:
+        return "navigation"
+    return "browser"
+
+
+def _safe_failure_reason(exc: Exception, *, step: str | None = None) -> str:
+    base = _base_failure_reason(exc)
+    effective_step = step if step is not None else getattr(exc, "_exam_step", None)
+    if effective_step is None:
+        return base
+    safe_step = effective_step if effective_step in PROJECT_QUERY_STEPS else "unknown"
+    return f"{safe_step}:{base}"
 
 
 def suggested_monitor_until(exams: tuple[Exam, ...] | list[Exam]) -> date | None:
