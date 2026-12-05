@@ -302,7 +302,30 @@ class ExamRequestTests(unittest.IsolatedAsyncioTestCase):
             await _query_exam_project(
                 page, "https://jwxt.njfu.edu.cn", "2026-2027-1", ExamProject("p1", "期末考试")
             )
-        self.assertEqual((ctx.exception.stage, ctx.exception.reason), ("follow_redirect", "session_expired"))
+        self.assertEqual((ctx.exception.stage, ctx.exception.reason), ("follow_redirect", "stub_login_redirect"))
+
+    async def test_query_project_ignores_uncalled_login_helper_inside_result_page(self) -> None:
+        html_with_helper = (
+            "<html><head><script>function onTimeout(){window.top.location.href="
+            "'https://uia.njfu.edu.cn/authserver/login';}</script></head>"
+            "<body><table><tr><th>考试科目</th><th>考试时间</th></tr>"
+            "<tr><td>离散数学</td><td>2026-12-26 14:00~16:00</td></tr></table></body></html>"
+        ).encode("utf-8")
+        frame = MagicMock(url="https://jwxt.njfu.edu.cn/jsxsd/xsks/xsksap_list")
+        response = MagicMock(
+            ok=True,
+            status=200,
+            url="https://jwxt.njfu.edu.cn/jsxsd/xsks/xsksap_list",
+            frame=frame,
+        )
+        response.body = AsyncMock(return_value=html_with_helper)
+        page = self._make_query_page(response)
+        html = await _query_exam_project(
+            page, "https://jwxt.njfu.edu.cn", "2026-2027-1", ExamProject("p1", "期末考试")
+        )
+        exams, recognized = parse_exam_html(html, "2026-2027-1", "p1", "期末考试")
+        self.assertTrue(recognized)
+        self.assertEqual(exams[0].course_name, "离散数学")
 
     async def test_wait_for_login_completion_waits_past_cas_ticket_redirect(self) -> None:
         urls = iter(

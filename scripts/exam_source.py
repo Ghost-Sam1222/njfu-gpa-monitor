@@ -52,6 +52,11 @@ AUTH_REASONS = frozenset(
         "account_locked",
         "still_on_login",
         "session_expired",
+        "http_downgrade",
+        "top_login_redirect",
+        "frame_login_redirect",
+        "iframe_login_blocked",
+        "stub_login_redirect",
         "form_unavailable",
         "auth",
     }
@@ -109,6 +114,14 @@ ALLOWED_NJFU_HOSTS = {
 EXAM_QUERY_PATH = "/jsxsd/xsks/xsksap_query"
 EXAM_PROJECT_PATH = "/jsxsd/xsks/xsksap_ksmc"
 EXAM_LIST_PATH = "/jsxsd/xsks/xsksap_list"
+EMPTY_EXAM_MARKERS = (
+    "未查询到数据",
+    "暂无数据",
+    "没有找到你要相关信息",
+    "没有找到相关数据",
+    "暂无考试安排",
+    "无考试安排",
+)
 PROJECT_QUERY_STEPS = frozenset(
     {
         "select_project",
@@ -495,6 +508,47 @@ async def _upgrade_insecure_njfu_form_targets(page: Any) -> None:
         await awaitable
 
 
+async def _ensure_project_selected_after_category(page: Any, project_id: str) -> None:
+    evaluate = getattr(page, "evaluate", None)
+    if not callable(evaluate):
+        return
+    maybe_current = evaluate("() => document.querySelector('#kw0401id')?.value ?? null")
+    if not inspect.isawaitable(maybe_current):
+        return
+    current_value = await maybe_current
+    if not isinstance(current_value, str) or current_value == project_id:
+        return
+    wait_fn = getattr(page, "wait_for_function", None)
+    if callable(wait_fn):
+        try:
+            maybe_wait = wait_fn(
+                """pid => Array.from(document.querySelectorAll('#kw0401id option'))
+                    .some(opt => opt.value === pid)""",
+                arg=project_id,
+                timeout=3000,
+            )
+            if inspect.isawaitable(maybe_wait):
+                await maybe_wait
+        except Exception:
+            await evaluate(
+                """() => {
+                    const cat = document.querySelector('#xqlb');
+                    if (cat) cat.value = '';
+                    if (typeof onckKsmc === 'function') onckKsmc();
+                }"""
+            )
+            if callable(wait_fn):
+                maybe_retry = wait_fn(
+                    """pid => Array.from(document.querySelectorAll('#kw0401id option'))
+                        .some(opt => opt.value === pid)""",
+                    arg=project_id,
+                    timeout=5000,
+                )
+                if inspect.isawaitable(maybe_retry):
+                    await maybe_retry
+    await page.select_option("#kw0401id", project_id)
+
+
 async def _query_exam_project(
     page: Any,
     base_url: str,
@@ -512,13 +566,15 @@ async def _query_exam_project(
         selected_category = await page.select_option("#xqlb", query_category)
         if query_category not in selected_category:
             raise ExamParseError("The exam project cannot be selected in the query form.")
+        await _ensure_project_selected_after_category(page, project.project_id)
 
         step = "submit_query"
         await _upgrade_insecure_njfu_form_targets(page)
         async with page.expect_response(lambda response: EXAM_LIST_PATH in response.url) as response_info:
             await page.click("#btn_query")
         response = await response_info.value
-        if _is_login_url(response.url):
+        response_url = str(getattr(response, "url", "") or "")
+        if _is_login_url(response_url):
             raise ExamAuthenticationError(
                 "The NJFU login session expired during the exam query.",
                 stage="submit_query",
@@ -553,7 +609,10 @@ async def _query_exam_project(
                 except UnicodeDecodeError:
                     continue
                 decoded_candidates.append(decoded)
-                if any(marker in decoded for marker in ("课程名称", "未查询到数据", "暂无数据")):
+                if (
+                    any(marker in decoded for marker in ("课程名称", "考试科目", *EMPTY_EXAM_MARKERS))
+                    and not _looks_like_login_page(decoded)
+                ):
                     return decoded
 
         result_frame = response.frame
@@ -565,10 +624,38 @@ async def _query_exam_project(
             step = "follow_redirect"
             redirect_url = _upgrade_njfu_http_url(urljoin(response.url, redirect_target))
             if _is_login_url(redirect_url):
+                if response_url.startswith("http://"):
+                    raise ExamAuthenticationError(
+                        "The NJFU exam form submitted over insecure HTTP and lost session state.",
+                        stage="submit_query",
+                        reason="http_downgrade",
+                    )
+                await page.wait_for_timeout(600)
+                await _await_frame_domcontentloaded(result_frame)
+                page_url = getattr(page, "url", "")
+                frame_url = getattr(result_frame, "url", "")
+                if isinstance(page_url, str) and _is_login_url(page_url):
+                    raise ExamAuthenticationError(
+                        "The NJFU login session expired during the exam query.",
+                        stage="follow_redirect",
+                        reason="top_login_redirect",
+                    )
+                if isinstance(frame_url, str) and _is_login_url(frame_url):
+                    raise ExamAuthenticationError(
+                        "The NJFU login session expired during the exam query.",
+                        stage="follow_redirect",
+                        reason="frame_login_redirect",
+                    )
+                if isinstance(frame_url, str) and frame_url.startswith("chrome-error://"):
+                    raise ExamAuthenticationError(
+                        "The NJFU login redirect was blocked inside the exam frame.",
+                        stage="follow_redirect",
+                        reason="iframe_login_blocked",
+                    )
                 raise ExamAuthenticationError(
                     "The NJFU login session expired during the exam query.",
                     stage="follow_redirect",
-                    reason="session_expired",
+                    reason="stub_login_redirect",
                 )
             _require_njfu_url(redirect_url)
             if getattr(result_frame, "url", "") != redirect_url:
@@ -644,6 +731,11 @@ _REDIRECT_PATTERN = re.compile(
 
 
 def _extract_redirect_target(html: str) -> str | None:
+    lowered = html.lower()
+    if len(html) >= 2048 or "<table" in lowered or "<form" in lowered:
+        return None
+    if re.search(r"\bfunction\s+[a-zA-Z0-9_$]*\s*\(", html):
+        return None
     match = _REDIRECT_PATTERN.search(html)
     return match.group(1).strip() if match else None
 
@@ -739,7 +831,7 @@ def parse_exam_html(
             continue
         exams = _parse_exam_rows(rows[header_index + 1 :], indexes, semester, project_id, project_name)
         return exams, True
-    if "未查询到数据" in html or "暂无数据" in html:
+    if any(marker in html for marker in EMPTY_EXAM_MARKERS):
         return [], True
     return [], False
 
@@ -769,7 +861,7 @@ def _parse_exam_rows(
     exams: list[Exam] = []
     for row in rows:
         course_name = value(row, "course_name")
-        if not course_name or "未查询到数据" in course_name:
+        if not course_name or any(marker in course_name for marker in EMPTY_EXAM_MARKERS):
             continue
         start_time, end_time = _parse_datetime_range(value(row, "exam_time"), semester)
         if start_time is None or end_time is None:
