@@ -57,6 +57,8 @@ AUTH_REASONS = frozenset(
         "frame_login_redirect",
         "iframe_login_blocked",
         "stub_login_redirect",
+        "cas_session_rejected",
+        "cas_loop_on_exam_list",
         "form_unavailable",
         "auth",
     }
@@ -549,14 +551,77 @@ async def _ensure_project_selected_after_category(page: Any, project_id: str) ->
     await page.select_option("#kw0401id", project_id)
 
 
+async def _recover_cas_service_session(page: Any, redirect_url: str) -> bool:
+    _require_njfu_url(redirect_url)
+    context = getattr(page, "context", None)
+    new_page_fn = getattr(context, "new_page", None)
+    if not callable(new_page_fn):
+        return False
+    maybe_page = new_page_fn()
+    if not inspect.isawaitable(maybe_page):
+        return False
+    temp_page = await maybe_page
+    try:
+        await temp_page.goto(redirect_url, wait_until="domcontentloaded", timeout=30000)
+        for _ in range(24):
+            temp_url = _upgrade_njfu_http_url(str(getattr(temp_page, "url", "") or ""))
+            if (
+                temp_url.startswith("https://")
+                and not _is_login_url(temp_url)
+                and "ticket=" not in temp_url.lower()
+            ):
+                await _await_frame_domcontentloaded(temp_page)
+                break
+            await temp_page.wait_for_timeout(250)
+        final_url = _upgrade_njfu_http_url(str(getattr(temp_page, "url", "") or ""))
+        if _is_login_url(final_url):
+            raise ExamAuthenticationError(
+                "The NJFU CAS session was rejected during the exam query.",
+                stage="follow_redirect",
+                reason="cas_session_rejected",
+            )
+        if final_url.startswith(("http://", "https://")):
+            _require_njfu_url(final_url)
+        return True
+    finally:
+        await temp_page.close()
+
+
+async def _ensure_exam_query_form(page: Any, base_url: str, semester: str) -> None:
+    current_url = str(getattr(page, "url", "") or "")
+    if not getattr(page, "url", None) or not isinstance(getattr(page, "url", None), str):
+        return
+    if EXAM_QUERY_PATH in current_url:
+        locator = getattr(page, "locator", None)
+        if not callable(locator):
+            return
+        maybe_count = locator("#kw0401id").count()
+        if not inspect.isawaitable(maybe_count) or await maybe_count == 1:
+            return
+    query_url = f"{base_url}{EXAM_QUERY_PATH}"
+    await page.goto(query_url, wait_until="domcontentloaded", timeout=60000)
+    _require_njfu_url(_upgrade_njfu_http_url(page.url))
+    if _is_login_url(page.url):
+        raise ExamAuthenticationError(
+            "The NJFU login session expired before the exam query.",
+            stage="open_exam",
+            reason="session_expired",
+        )
+    await _upgrade_insecure_njfu_form_targets(page)
+    await _discover_exam_projects(page, semester)
+
+
 async def _query_exam_project(
     page: Any,
     base_url: str,
     semester: str,
     project: ExamProject,
+    *,
+    allow_cas_retry: bool = True,
 ) -> str:
     step = "select_project"
     try:
+        await _ensure_exam_query_form(page, base_url, semester)
         query_category = _infer_query_category(project.name)
         selected_project = await page.select_option("#kw0401id", project.project_id)
         if project.project_id not in selected_project:
@@ -647,15 +712,23 @@ async def _query_exam_project(
                         reason="frame_login_redirect",
                     )
                 if isinstance(frame_url, str) and frame_url.startswith("chrome-error://"):
+                    if allow_cas_retry and await _recover_cas_service_session(page, redirect_url):
+                        return await _query_exam_project(
+                            page, base_url, semester, project, allow_cas_retry=False
+                        )
                     raise ExamAuthenticationError(
                         "The NJFU login redirect was blocked inside the exam frame.",
                         stage="follow_redirect",
                         reason="iframe_login_blocked",
                     )
+                if allow_cas_retry and await _recover_cas_service_session(page, redirect_url):
+                    return await _query_exam_project(
+                        page, base_url, semester, project, allow_cas_retry=False
+                    )
                 raise ExamAuthenticationError(
                     "The NJFU login session expired during the exam query.",
                     stage="follow_redirect",
-                    reason="stub_login_redirect",
+                    reason="stub_login_redirect" if allow_cas_retry else "cas_loop_on_exam_list",
                 )
             _require_njfu_url(redirect_url)
             if getattr(result_frame, "url", "") != redirect_url:

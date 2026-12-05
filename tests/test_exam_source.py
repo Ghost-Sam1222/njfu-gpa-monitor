@@ -327,6 +327,57 @@ class ExamRequestTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(recognized)
         self.assertEqual(exams[0].course_name, "离散数学")
 
+    async def test_query_project_recovers_via_top_level_cas_handshake(self) -> None:
+        frame = MagicMock(url="https://jwxt.njfu.edu.cn/jsxsd/xsks/xsksap_list")
+        first_response = MagicMock(
+            ok=True,
+            status=200,
+            url="https://jwxt.njfu.edu.cn/jsxsd/xsks/xsksap_list",
+            frame=frame,
+        )
+        first_response.body = AsyncMock(
+            return_value=b"<script>window.location.href='https://uia.njfu.edu.cn/authserver/login?service=x'</script>"
+        )
+        second_response = MagicMock(
+            ok=True,
+            status=200,
+            url="https://jwxt.njfu.edu.cn/jsxsd/xsks/xsksap_list",
+            frame=frame,
+        )
+        second_response.body = AsyncMock(
+            return_value="<table><tr><th>课程名称</th><th>考试时间</th></tr><tr><td>概率论</td><td>2026-12-28 09:00~11:00</td></tr></table>".encode("utf-8")
+        )
+        page = MagicMock()
+        page.select_option = AsyncMock(side_effect=[["p1"], ["3"], ["p1"], ["3"]])
+        page.click = AsyncMock()
+        page.wait_for_timeout = AsyncMock()
+        fut1: asyncio.Future[Any] = asyncio.Future()
+        fut1.set_result(first_response)
+        fut2: asyncio.Future[Any] = asyncio.Future()
+        fut2.set_result(second_response)
+        ctx1, ctx2 = MagicMock(), MagicMock()
+        ctx1.__aenter__ = AsyncMock(return_value=SimpleNamespace(value=fut1))
+        ctx1.__aexit__ = AsyncMock(return_value=False)
+        ctx2.__aenter__ = AsyncMock(return_value=SimpleNamespace(value=fut2))
+        ctx2.__aexit__ = AsyncMock(return_value=False)
+        page.expect_response.side_effect = [ctx1, ctx2]
+
+        temp_page = MagicMock(url="https://jwxt.njfu.edu.cn/jsxsd/xsks/xsksap_list")
+        temp_page.goto = AsyncMock()
+        temp_page.wait_for_load_state = AsyncMock()
+        temp_page.wait_for_timeout = AsyncMock()
+        temp_page.close = AsyncMock()
+        page.context.new_page = AsyncMock(return_value=temp_page)
+
+        html = await _query_exam_project(
+            page, "https://jwxt.njfu.edu.cn", "2026-2027-1", ExamProject("p1", "期末考试")
+        )
+        temp_page.goto.assert_awaited_once()
+        temp_page.close.assert_awaited_once()
+        exams, recognized = parse_exam_html(html, "2026-2027-1", "p1", "期末考试")
+        self.assertTrue(recognized)
+        self.assertEqual(exams[0].course_name, "概率论")
+
     async def test_wait_for_login_completion_waits_past_cas_ticket_redirect(self) -> None:
         urls = iter(
             [
