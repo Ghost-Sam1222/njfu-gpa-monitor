@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from typing import Any, Protocol
 from urllib.parse import urljoin, urlparse
 
-from config import DEFAULT_BASE_URL, infer_semester
+from config import DEFAULT_BASE_URL, beijing_today, infer_semester
 from models import Exam
 
 
@@ -1167,7 +1167,7 @@ def _exam_to_json(exam: Exam) -> dict[str, str]:
 
 def _build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Query NJFU exam arrangements.")
-    parser.add_argument("--semester", default=os.environ.get("JW_SEMESTER") or infer_semester(date.today()))
+    parser.add_argument("--semester", default=os.environ.get("JW_SEMESTER") or infer_semester(beijing_today()))
     parser.add_argument("--base-url", default=os.environ.get("JW_BASE_URL") or DEFAULT_BASE_URL)
     parser.add_argument(
         "--format",

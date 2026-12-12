@@ -3,13 +3,51 @@ from __future__ import annotations
 import io
 import json
 import unittest
+from datetime import date
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from setup_wizard import Handler
+from setup_wizard import Handler, semester_defaults
+from config import infer_semester
 
 
 class FirstRunSetupTests(unittest.TestCase):
+    def test_term_boundaries_and_grading_extension(self):
+        self.assertEqual(infer_semester(date(2027, 1, 31)), "2026-2027-1")
+        self.assertEqual(infer_semester(date(2027, 2, 1)), "2026-2027-2")
+        self.assertEqual(infer_semester(date(2027, 8, 1)), "2027-2028-1")
+        saved = dict(JW_SEMESTER="2026-2027-1", MONITOR_UNTIL="2027-02-03",
+                     MONITOR_ENABLED="true", COMPLETION_MODE="names",
+                     EXPECTED_COURSE_NAMES="demo", CHECK_INTERVAL_HOURS="6")
+        self.assertEqual(semester_defaults(saved, date(2027, 2, 3)), saved)
+        new = semester_defaults(saved, date(2027, 2, 4))
+        self.assertEqual(new["JW_SEMESTER"], "2026-2027-2")
+        self.assertEqual(new["MONITOR_ENABLED"], "false")
+        self.assertEqual(new["CHECK_INTERVAL_HOURS"], "6")
+        self.assertFalse(new.get("EXPECTED_COURSE_NAMES"))
+        self.assertFalse(new.get("MONITOR_UNTIL"))
+
+    def test_old_dates_cannot_enable_a_new_term(self):
+        self.payload["variables"].update(MONITOR_ENABLED="true", CHECK_START_DATE="2026-06-22",
+                                         MONITOR_UNTIL="2026-08-09")
+        status, result = self.post("/api/apply", self.payload)
+        self.assertEqual(status, 400)
+        self.assertIn("日期", result["error"])
+        self.assertEqual(self.saved_variables, {})
+
+    @patch("setup_wizard.beijing_today", return_value=date(2026, 12, 13))
+    def test_switch_and_save_removes_old_targets(self, _today):
+        self.saved_variables.update(JW_SEMESTER="2025-2026-2", EXPECTED_COURSE_NAMES="demo",
+                                    EXPECTED_GRADE_COUNT="5", MONITOR_UNTIL="2026-08-09")
+        self.payload["variables"].update(MONITOR_ENABLED="true", CHECK_START_DATE="2026-12-02",
+                                         MONITOR_UNTIL="2027-02-03")
+        self.payload["secrets"]["BARK_DEVICE_KEY"] = "offline-device"
+        self.verify()
+        self.assertEqual(self.post("/api/apply", self.payload)[0], 200)
+        self.assertNotIn("EXPECTED_COURSE_NAMES", self.saved_variables)
+        self.assertNotIn("EXPECTED_GRADE_COUNT", self.saved_variables)
+        self.assertEqual(self.saved_variables["MONITOR_UNTIL"], "2027-02-03")
+
     def setUp(self) -> None:
         self.saved_secrets: dict[str, str] = {}
         self.saved_variables: dict[str, str] = {}
@@ -60,6 +98,8 @@ class FirstRunSetupTests(unittest.TestCase):
             self.saved_secrets[args[2]] = stdin
         elif args[:2] == ("variable", "set"):
             self.saved_variables[args[2]] = args[args.index("--body") + 1]
+        elif args[:2] == ("variable", "delete"):
+            self.saved_variables.pop(args[2])
         elif args[:2] not in {
             ("auth", "status"), ("repo", "view"), ("workflow", "enable"), ("workflow", "run"),
         } and not (args[0] == "api" and args[3].endswith("/actions/permissions/workflow")):

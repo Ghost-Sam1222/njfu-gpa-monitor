@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from notifications import NotificationError, NotificationSettings
@@ -67,9 +67,15 @@ def resolve_completion_mode(
     return mode
 
 
+def beijing_today() -> date:
+    return datetime.now(timezone(timedelta(hours=8))).date()
+
+
 def infer_semester(today: date) -> str:
     if today.month >= 8:
         return f"{today.year}-{today.year + 1}-1"
+    if today.month == 1:
+        return f"{today.year - 1}-{today.year}-1"
     return f"{today.year - 1}-{today.year}-2"
 
 
@@ -145,7 +151,7 @@ def load_settings() -> Settings:
         username=username,
         password=password,
         cookie=cookie,
-        semester=env("JW_SEMESTER", infer_semester(date.today())),
+        semester=env("JW_SEMESTER", infer_semester(beijing_today())),
         enabled=enabled,
         force_check=parse_bool(env("FORCE_CHECK"), False),
         monitor_until=monitor_until,

@@ -23,7 +23,7 @@ from urllib.request import Request, urlopen
 
 from grade_source import GradeAuthenticationError, GradeParseError, GradeSourceError, fetch_grades
 from exam_source import ExamSourceError, suggestion_for_setup
-from config import infer_semester
+from config import beijing_today, infer_semester
 from term_summary import inspect_term_summary
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -70,6 +70,33 @@ VARIABLE_NAMES = {
     "BARK_SOUND",
     "BARK_ICON",
 }
+
+
+def dates_match_term(term: str, start: str, until: str) -> bool:
+    try:
+        end = date.fromisoformat(until)
+        first = date.fromisoformat(start) if start else None
+    except ValueError:
+        return False
+    if first and (first > end or infer_semester(first) != term):
+        return False
+    # Allow the extra grading month after the term boundary.
+    return infer_semester(end) == term or (
+        end.month in (2, 8) and infer_semester(end.replace(month=end.month - 1)) == term
+    )
+
+
+def semester_defaults(saved: dict[str, str], today: date) -> dict[str, str]:
+    current = infer_semester(today)
+    term = saved.get("JW_SEMESTER", "")
+    until = saved.get("MONITOR_UNTIL", "")
+    # Keep an active grading window across the February/August boundary.
+    active = saved.get("MONITOR_ENABLED") == "true" and until >= today.isoformat()
+    if (term >= current or active) and (not until or dates_match_term(term, saved.get("CHECK_START_DATE", ""), until)):
+        return saved
+    return {**saved, "JW_SEMESTER": current, "MONITOR_ENABLED": "false",
+            "CHECK_START_DATE": "", "MONITOR_UNTIL": "", "COMPLETION_MODE": "date",
+            "EXPECTED_COURSE_NAMES": "", "EXPECTED_GRADE_COUNT": ""}
 
 
 def repository_variables(repository: str) -> dict[str, str]:
@@ -371,6 +398,8 @@ class Handler(BaseHTTPRequestHandler):
             installed = shutil.which("gh") is not None
             authenticated = installed and gh("auth", "status", "--hostname", "github.com").returncode == 0
             repository = suggested_repository()
+            today = beijing_today()
+            saved = repository_variables(repository) if authenticated else {}
             self._json(
                 200,
                 {
@@ -378,8 +407,8 @@ class Handler(BaseHTTPRequestHandler):
                     "gh_authenticated": authenticated,
                     "repository": repository,
                     "cloud": self.server.cloud,
-                    "semester": infer_semester(date.today()),
-                    "variables": repository_variables(repository) if authenticated else {},
+                    "semester": infer_semester(today),
+                    "variables": semester_defaults(saved, today),
                 },
             )
             return
@@ -526,6 +555,12 @@ class Handler(BaseHTTPRequestHandler):
         if monitor_enabled and not monitor_until:
             self._json(400, {"ok": False, "error": "启用监控时必须填写停止日期。"})
             return
+        if monitor_enabled:
+            start = str(variables_payload.get("CHECK_START_DATE", "")).strip()
+            semester = str(variables_payload.get("JW_SEMESTER", ""))
+            if monitor_until < beijing_today().isoformat() or not dates_match_term(semester, start, monitor_until):
+                self._json(400, {"ok": False, "error": "请核对本学期起止日期，停止日期不能已过期。"})
+                return
         if completion_mode not in {"count", "names", "date"}:
             self._json(400, {"ok": False, "error": "请选择一种成绩完成方式。"})
             return
@@ -550,6 +585,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         existing_names = set(existing.stdout.splitlines())
         existing_variables = repository_variables(repository)
+        if existing_variables.get("JW_SEMESTER") != variables_payload.get("JW_SEMESTER"):
+            if completion_mode != "names":
+                variables_payload["EXPECTED_COURSE_NAMES"] = ""
+            if completion_mode != "count":
+                variables_payload["EXPECTED_GRADE_COUNT"] = ""
         login_error = login_configuration_error(
             existing_names,
             secrets_payload,
