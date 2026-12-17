@@ -17,6 +17,17 @@ class GradeAuthenticationError(GradeSourceError):
     pass
 
 
+class VerificationRequired(GradeAuthenticationError):
+    pass
+
+
+def _requires_verification(text: str) -> bool:
+    return (
+        ("二次认证" in text and ("短信验证码" in text or "双因子" in text))
+        or ("检测到新的登录设备" in text and "设为可信任设备" in text)
+    )
+
+
 class GradeParseError(GradeSourceError):
     pass
 
@@ -79,7 +90,7 @@ async def fetch_grades(settings: Settings) -> list[Grade]:
 
 async def _fetch_grades(settings: Settings) -> list[Grade]:
     try:
-        from playwright.async_api import async_playwright
+        from playwright.async_api import TimeoutError as BrowserTimeout, async_playwright
     except ImportError as exc:
         raise GradeSourceError("Playwright is not installed; run pip install -r requirements.txt.") from exc
 
@@ -109,9 +120,18 @@ async def _fetch_grades(settings: Settings) -> list[Grade]:
                 await page.fill("#username", settings.username)
                 await page.fill('#passwordShow:visible, #password:visible', settings.password)
                 await page.click('#fm1 #passbutton:visible, button[type="submit"]:visible')
-                await page.wait_for_load_state("domcontentloaded", timeout=60000)
-                await page.wait_for_timeout(1200)
+                try:
+                    await page.wait_for_url(
+                        lambda url: urlparse(url).hostname == "jwxt.njfu.edu.cn",
+                        wait_until="domcontentloaded", timeout=10000,
+                    )
+                except BrowserTimeout:
+                    if urlparse(page.url).hostname == "jwxt.njfu.edu.cn":
+                        raise
             _require_njfu_url(page.url)
+            if urlparse(page.url).hostname in {"uia.njfu.edu.cn", "authserver.njfu.edu.cn"}:
+                if _requires_verification(await page.locator("body").inner_text()):
+                    raise VerificationRequired("学校要求二次认证，本轮已停止重试。请在学校官方页面完成验证。")
             if _is_login_url(page.url):
                 raise GradeAuthenticationError("登录未完成，请检查账号密码；若学校要求验证码，请稍后重试。")
 

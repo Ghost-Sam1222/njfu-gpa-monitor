@@ -19,6 +19,7 @@ class MonitorState:
     complete: bool = False
     completion_key: str = ""
     consecutive_failures: int = 0
+    verification_alerted: bool = False
 
     def delivered(self, channel: str) -> set[str]:
         return self.delivered_by_channel.setdefault(channel, set())
@@ -60,6 +61,7 @@ def load_state(path: Path, semester: str) -> MonitorState:
         complete=bool(raw.get("complete", False)),
         completion_key=raw.get("completion_key", ""),
         consecutive_failures=int(raw.get("consecutive_failures", 0)),
+        verification_alerted=raw.get("verification_alerted") is True,
     )
 
 
@@ -78,6 +80,7 @@ def save_state(path: Path, state: MonitorState) -> None:
         "complete": state.complete,
         "completion_key": state.completion_key,
         "consecutive_failures": state.consecutive_failures,
+        "verification_alerted": state.verification_alerted,
     }
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")

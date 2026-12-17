@@ -19,17 +19,24 @@ STALE_TABLE = EMPTY_TABLE.replace("</table>", f"<tr><td>{SEMESTER}</td><td>合�
 
 
 class GradeResponseFlowTests(unittest.TestCase):
-    def run_response(self, response: str, directory: str) -> tuple[int, MagicMock, AsyncMock]:
+    def run_response(self, response: str, directory: str, challenge: bool = False) -> tuple[int, MagicMock, AsyncMock]:
         page = SimpleNamespace(
             url="https://jwxt.njfu.edu.cn/jsxsd/kscj/cjcx_list",
             goto=AsyncMock(), evaluate=AsyncMock(return_value=response),
             content=AsyncMock(return_value=STALE_TABLE),
         )
+        if challenge:
+            page.url = "https://uia.njfu.edu.cn/authserver/login"
+            page.fill = AsyncMock()
+            page.click = AsyncMock()
+            page.wait_for_url = AsyncMock(side_effect=TimeoutError())
+            page.locator = MagicMock(return_value=SimpleNamespace(inner_text=AsyncMock(return_value=response)))
         context = SimpleNamespace(new_page=AsyncMock(return_value=page))
         browser = SimpleNamespace(new_context=AsyncMock(return_value=context), close=AsyncMock())
         manager = MagicMock()
         manager.__aenter__.return_value = SimpleNamespace(chromium=SimpleNamespace(launch=AsyncMock(return_value=browser)))
         browser_module = ModuleType("playwright.async_api")
+        browser_module.TimeoutError = TimeoutError
         browser_module.async_playwright = MagicMock(return_value=manager)
         environment = {
             "JW_USERNAME": "synthetic-student", "JW_PASSWORD": "synthetic-password",
@@ -45,7 +52,20 @@ class GradeResponseFlowTests(unittest.TestCase):
             "check_grades.send_channel",
         ) as sender, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             status = main()
+        if challenge:
+            page.click.assert_awaited_once()
+            page.evaluate.assert_not_awaited()
         return status, sender, page.content
+
+    def test_sms_challenge_and_recovery(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            status, sender, _ = self.run_response("二次认证 短信验证码", directory, challenge=True)
+            self.assertEqual(status, 1)
+            sender.assert_called_once()
+            self.assertTrue(load_state(path, SEMESTER).verification_alerted)
+            self.assertEqual(self.run_response(EMPTY_TABLE, directory)[0], 0)
+            self.assertFalse(load_state(path, SEMESTER).verification_alerted)
 
     def test_invalid_query_response_cannot_use_stale_page_or_change_baseline(self) -> None:
         invalid_responses = (

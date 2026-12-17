@@ -18,12 +18,12 @@ from check_grades import (
     run,
     should_skip,
 )
-from grade_source import GradeSourceError
+from grade_source import GradeSourceError, VerificationRequired, _requires_verification
 from config import Settings
 from completion import cached_completion
 from models import Grade
 from notifications import NotificationError, NotificationSettings
-from state import MonitorState, load_state
+from state import MonitorState, load_state, save_state
 
 
 def settings() -> Settings:
@@ -409,6 +409,31 @@ class MonitorPolicyTests(unittest.TestCase):
             self.assertEqual(sender.call_count, 1)
             self.assertEqual(state.email_pending_count, 0)
             self.assertEqual(state.delivered("email"), {item.identity(configured.state_salt), marker})
+
+    def test_verification_markers(self):
+        self.assertTrue(_requires_verification("二次认证\n请使用短信验证码"))
+        self.assertTrue(_requires_verification("检测到新的登录设备\n设为可信任设备"))
+        self.assertFalse(_requires_verification("账号登录 短信验证码登录"))
+
+    def test_verification_stops_retries_and_preserves_baseline(self):
+        with TemporaryDirectory() as directory:
+            cfg = replace(settings(), force_check=True, state_path=Path(directory) / "state.json",
+                          notifications=NotificationSettings(bark_device_key="test"))
+            state = load_state(cfg.state_path, cfg.semester)
+            state.observed_hashes.add("existing")
+            state.consecutive_failures = 3
+            save_state(cfg.state_path, state)
+            with patch("check_grades.load_settings", return_value=cfg), patch(
+                "check_grades.fetch_grades", side_effect=VerificationRequired("private")
+            ) as fetch, patch("check_grades.send_channel") as send:
+                for _ in range(2):
+                    with self.assertRaises(VerificationRequired):
+                        run()
+            self.assertEqual(fetch.call_count, 2)
+            send.assert_called_once()
+            self.assertIn("二次认证", send.call_args.args[-1])
+            self.assertNotIn("private", send.call_args.args[-1])
+            self.assertEqual(load_state(cfg.state_path, cfg.semester).observed_hashes, {"existing"})
 
     def test_third_consecutive_source_failure_sends_one_health_alert(self) -> None:
         with TemporaryDirectory() as directory:

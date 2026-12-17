@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 from config import ConfigError, Settings, load_settings
 from completion import completion_key
-from grade_source import GradeSourceError, fetch_grades
+from grade_source import GradeSourceError, VerificationRequired, fetch_grades
 from models import Grade
 from notifications import NotificationError, send_channel, send_email
 from report import weighted_average, write_transcript
@@ -67,6 +67,8 @@ def fetch_grades_with_retry(
     for attempt in range(1, attempts + 1):
         try:
             return asyncio.run(fetch_grades(settings))
+        except VerificationRequired:
+            raise
         except GradeSourceError:
             if attempt == attempts:
                 raise
@@ -190,19 +192,25 @@ def deliver_email(
     return []
 
 
-def deliver_health_alert(settings: Settings, count: int) -> None:
+def deliver_health_alert(settings: Settings, count: int, *, verification: bool = False) -> bool:
     title = "NJFU GPA 监控需要处理"
     body = f"已连续 {count} 次无法读取教务系统。请重新打开设置页验证登录；通知中未包含课程或成绩。"
+    if verification:
+        body = "学校要求二次认证，本轮已停止查分。请在学校官方页面完成验证；本机验证不一定适用于云端。"
+    sent = False
     for channel in settings.notifications.realtime_channels():
         try:
             send_channel(settings.notifications, channel, title, body)
+            sent = True
         except NotificationError:
             print(f"Health alert failed: channel={channel}.", file=sys.stderr)
     if settings.notifications.email_enabled():
         try:
             send_email(settings.notifications, title, body, f"<p>{body}</p>")
+            sent = True
         except NotificationError:
             print("Health alert failed: channel=email.", file=sys.stderr)
+    return sent
 
 
 def run() -> None:
@@ -230,6 +238,11 @@ def run() -> None:
 
     try:
         grades = fetch_grades_with_retry(settings)
+    except VerificationRequired:
+        if not state.verification_alerted:
+            state.verification_alerted = deliver_health_alert(settings, 0, verification=True)
+        save_state(settings.state_path, state)
+        raise
     except GradeSourceError:
         state.consecutive_failures += 1
         if state.consecutive_failures >= 3 and state.consecutive_failures % 3 == 0:
@@ -237,6 +250,7 @@ def run() -> None:
         save_state(settings.state_path, state)
         raise
     state.consecutive_failures = 0
+    state.verification_alerted = False
     grades_by_hash = {grade.identity(settings.state_salt): grade for grade in grades}
     current_hashes = set(grades_by_hash)
     detected_complete = is_complete(settings, grades)

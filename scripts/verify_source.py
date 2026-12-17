@@ -6,7 +6,7 @@ import sys
 from types import SimpleNamespace
 
 from config import DEFAULT_BASE_URL, env
-from grade_source import GradeAuthenticationError, GradeSourceError, fetch_grades
+from grade_source import GradeAuthenticationError, GradeSourceError, VerificationRequired, fetch_grades
 
 
 async def verify_source() -> str:
@@ -27,6 +27,9 @@ def main() -> int:
         status = asyncio.run(verify_source())
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
+        return 1
+    except VerificationRequired:
+        print("学校要求二次认证，请在学校官方页面完成验证。", file=sys.stderr)
         return 1
     except GradeAuthenticationError:
         print("教务登录未完成，请在云端设置页重新验证；可能需要学校的交互验证。", file=sys.stderr)
